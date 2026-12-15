@@ -16,9 +16,9 @@ Windows may say "Windows protected your PC", because the app isn't code-signed. 
 |---|---|
 | **CPU cap** | Discord runs inside a Windows Job Object with a hard CPU cap: 10% of your CPU while you use it, 5% while it's quiet in the background. You can change both in the window. |
 | **Smart switching** | The higher cap kicks in instantly when Discord comes to the front, when the mouse is over it, during voice calls, and while it plays sound or video. |
-| **Cores** | Discord runs on the two CPU cores your games use last (or on all cores, for CPUs with fewer than 6). |
+| **Cores** | Discord is kept on two of your CPU's cores (the last two), so it can't spread over all of them. CPUs with fewer than 6 cores keep all of them. |
 | **Memory** | After 90 seconds of quiet, it frees Discord's memory and marks it low priority, so games get RAM first. |
-| **Game mode** | While a full-screen game is in front, Discord drops to below-normal priority. It doesn't when you're in a call. |
+| **Game mode** | While a full-screen game is in front and Discord is quiet, the part that draws Discord's window drops to below-normal priority. Its sound, video and graphics processes are left alone, and nothing changes while you're in a call. |
 | **GPU switch** | One click (in the window, from the tray, or with the desktop shortcut) moves Discord between your integrated and dedicated GPU. CordCap checks that the switch worked, and if Discord needs a restart to finish, it waits until you're out of a call. |
 | **Per-program GPU** | Discord's interface goes on the GPU you pick. Its voice and video engine prefers the dedicated GPU, for better encoding. |
 | **NVIDIA** | Gives Discord "Normal" power in its NVIDIA driver profile, and a 60 fps cap while it draws on the NVIDIA card. |

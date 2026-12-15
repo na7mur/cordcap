@@ -22,6 +22,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 static class Program {
+    public const string Version = "6.1";
     public static string TaskName { get { return Installer.TaskName; } }
 
     [STAThread]
@@ -38,6 +39,7 @@ static class Program {
             try { File.WriteAllText(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "nv-result.txt"), res); } catch { }
             return;
         }
+        if (args.Length > 0 && args[0] == "--selftest") { Guard.SelfTest(args.Length > 1 ? args[1] : null, args.Length > 2 && args[2] == "live"); return; }
         // Double-clicked with no arguments: install if CordCap isn't installed, else open the running one's window.
         if (args.Length == 0 || args[0] == "--install") { Installer.Launch(args.Length > 0); return; }
         if (args[0] == "--uninstall") { Installer.UninstallFromOutside(); return; }
@@ -788,7 +790,7 @@ static class Guard {
             while (j + 1 < cpus.Count && int.Parse(cpus[j + 1]) == int.Parse(cpus[j]) + 1) j++;
             runs.Add(j > i ? a + "\u2013" + cpus[j] : cpus[i]); i = j + 1;
         }
-        return "CPUs " + string.Join(", ", runs.ToArray()) + " (physical cores " + string.Join(" & ", phys.ToArray()) + ", which games use last)";
+        return "CPUs " + string.Join(", ", runs.ToArray()) + " (physical cores " + string.Join(" & ", phys.ToArray()) + ", the last two)";
     }
 
     // ---- settings
@@ -1083,7 +1085,7 @@ static class Guard {
             own = QueryInformationJobObject(IntPtr.Zero, 9, out e, (uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT)), IntPtr.Zero)
                 ? "in its starter's job (limit flags 0x" + e.Basic.LimitFlags.ToString("X") + ")" : "in a job";
         }
-        Log("CordCap v6 started: cap " + cap + "% active" + (auto ? ", " + quiet + "% quiet (auto)" : " (fixed)") +
+        Log("CordCap " + Program.Version + " started: cap " + cap + "% active" + (auto ? ", " + quiet + "% quiet (auto)" : " (fixed)") +
             ", GPU " + (gpu == 1 ? "iGPU" : gpu == 2 ? "main" : "Windows decides") + ", cores " + coresText + "; CordCap itself is " + own);
         return true;
     }
@@ -1462,27 +1464,94 @@ static class Guard {
         int st; bool fullscreen = SHQueryUserNotificationState(out st) == 0 && (st == 2 || st == 3);   // full-screen app / D3D
         int wantGame = gameMode && fullscreen && quietNow && !inCall ? 1 : 0;
         if (wantGame == gameState) { if (gameState == 1) LowerNew(pids); return; }
-        if (wantGame == 1) { gameDone.Clear(); LowerNew(pids); Log("full-screen game in front: Discord's priority lowered while it's quiet"); }
+        if (wantGame == 1) { gameDone.Clear(); LowerNew(pids); Log("full-screen game in front: Discord's window process lowered to below normal while it's quiet (" + savedPrio.Count + ")"); }
         else {
-            ForEachDiscord(pids, delegate(uint pid, IntPtr h) {
-                if (GetPriorityClass(h) != BELOW_NORMAL) return;     // Discord changed it itself since: keep its choice
-                uint p; if (!savedPrio.TryGetValue(pid, out p)) p = NORMAL_PRIORITY;
-                SetPriorityClass(h, p);
-            });
-            savedPrio.Clear(); gameDone.Clear();
+            RestoreLowered(pids);
             if (gameState == 1) Log("Discord's priority restored");
         }
         gameState = wantGame;
+    }
+
+    // Game mode lowers only the processes that draw Discord's window (Chromium renderers), and only from Normal.
+    // It leaves the main process, the GPU process (which Discord runs above normal), the audio and network
+    // services, discord_media.exe and anything Chromium already put at Idle alone: lowering those could make
+    // sound or drawing stutter, and "lowering" an Idle process to Below Normal would raise it.
+    public static bool ShouldLower(uint priorityClass, string commandLine) {
+        return priorityClass == NORMAL_PRIORITY && commandLine != null && commandLine.Contains("--type=renderer");
     }
 
     static void LowerNew(HashSet<uint> pids) {
         foreach (var pid in pids) {
             if (gameDone.Contains(pid)) continue; gameDone.Add(pid);
             IntPtr h = OpenProcess(ACCESS, false, pid); if (h == IntPtr.Zero) continue;
-            uint p = GetPriorityClass(h);
-            if (p != 0) { savedPrio[pid] = p == BELOW_NORMAL ? NORMAL_PRIORITY : p; SetPriorityClass(h, BELOW_NORMAL); }
-            CloseHandle(h);
+            try {
+                if (ShouldLower(GetPriorityClass(h), CommandLine(h)) && SetPriorityClass(h, BELOW_NORMAL)) savedPrio[pid] = NORMAL_PRIORITY;
+            } finally { CloseHandle(h); }
         }
+    }
+
+    // Puts back only what game mode lowered, and only if it's still Below Normal (if Discord changed it since, keep that).
+    static void RestoreLowered(HashSet<uint> pids) {
+        ForEachDiscord(pids, delegate(uint pid, IntPtr h) {
+            uint p; if (!savedPrio.TryGetValue(pid, out p)) return;
+            if (GetPriorityClass(h) == BELOW_NORMAL) SetPriorityClass(h, p);
+        });
+        savedPrio.Clear(); gameDone.Clear();
+    }
+
+    // --selftest [file] [live]: checks game mode's choice of processes, and with "live" lowers and restores the running
+    // Discord's renderers once, checking every Discord process ends where it started. Writes a report; changes nothing else.
+    public static void SelfTest(string outFile, bool live) {
+        var sb = new StringBuilder(); int fails = 0;
+        Action<bool, string> check = delegate(bool ok, string what) { sb.Append(ok ? "PASS  " : "FAIL  ").Append(what).Append("\r\n"); if (!ok) fails++; };
+        const uint IDLE = 0x40, ABOVE = 0x8000;
+        check(ShouldLower(NORMAL_PRIORITY, "Discord.exe --type=renderer --enable-blink"), "Normal renderer is lowered");
+        check(!ShouldLower(IDLE, "Discord.exe --type=renderer"), "Idle renderer is left alone (not raised)");
+        check(!ShouldLower(BELOW_NORMAL, "Discord.exe --type=renderer"), "Below Normal renderer is left alone");
+        check(!ShouldLower(ABOVE, "Discord.exe --type=gpu-process"), "GPU process is left alone");
+        check(!ShouldLower(NORMAL_PRIORITY, "Discord.exe --type=gpu-process"), "GPU process at Normal is left alone");
+        check(!ShouldLower(NORMAL_PRIORITY, "Discord.exe --type=utility --utility-sub-type=audio.mojom.AudioService"), "audio service is left alone");
+        check(!ShouldLower(NORMAL_PRIORITY, "Discord.exe --type=utility --utility-sub-type=network.mojom.NetworkService"), "network service is left alone");
+        check(!ShouldLower(NORMAL_PRIORITY, "\"Discord.exe\""), "main process is left alone");
+        check(!ShouldLower(NORMAL_PRIORITY, "discord_media.exe --foo"), "discord_media.exe is left alone");
+        check(!ShouldLower(NORMAL_PRIORITY, null), "unreadable command line is left alone");
+        if (live) {
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Discord");
+            var pids = new HashSet<uint>(); var before = new Dictionary<uint, uint>(); var role = new Dictionary<uint, string>();
+            foreach (var pid in Pids()) {
+                IntPtr h = OpenProcess(QUERY, false, pid); if (h == IntPtr.Zero) continue;
+                try {
+                    string path = ImagePath(h); if (!IsAppDiscord(path)) continue;
+                    string cl = CommandLine(h) ?? ""; int t = cl.IndexOf("--type=");
+                    pids.Add(pid); before[pid] = GetPriorityClass(h);
+                    role[pid] = Path.GetFileName(path) + " " + (t < 0 ? "(main)" : cl.Substring(t + 7).Split(' ')[0]);
+                } finally { CloseHandle(h); }
+            }
+            check(pids.Count > 0, "found Discord running (" + pids.Count + " processes)");
+            savedPrio.Clear(); gameDone.Clear();
+            LowerNew(pids);
+            var during = new Dictionary<uint, uint>();
+            ForEachDiscord(pids, delegate(uint pid, IntPtr h) { during[pid] = GetPriorityClass(h); });
+            int lowered = 0;
+            foreach (var pid in pids) {
+                uint d; if (!during.TryGetValue(pid, out d)) continue;
+                bool isRenderer = role[pid].EndsWith(" renderer");
+                bool want = isRenderer && before[pid] == NORMAL_PRIORITY;
+                if (want) lowered++;
+                check(want ? d == BELOW_NORMAL : d == before[pid],
+                      "game on:  " + pid + " " + role[pid] + "  0x" + before[pid].ToString("X") + " -> 0x" + d.ToString("X") + (want ? " (lowered)" : " (untouched)"));
+            }
+            check(lowered > 0, "at least one renderer was lowered (" + lowered + ")");
+            RestoreLowered(pids);
+            ForEachDiscord(pids, delegate(uint pid, IntPtr h) {
+                uint a = GetPriorityClass(h);
+                check(a == before[pid], "game off: " + pid + " " + role[pid] + "  back to 0x" + a.ToString("X"));
+            });
+            check(savedPrio.Count == 0 && gameDone.Count == 0, "game mode state cleared");
+        }
+        sb.Append(fails == 0 ? "ALL PASSED\r\n" : fails + " FAILED\r\n");
+        try { File.WriteAllText(outFile ?? Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "selftest.txt"), sb.ToString()); } catch { }
+        Environment.ExitCode = fails == 0 ? 0 : 1;
     }
 
     // ---- meter: job CPU time sampled every 250 ms; 1-second points for the graph, 2 s "now", 30 s average and peak
@@ -1821,15 +1890,17 @@ static class Installer {
         return p.HasExited ? p.ExitCode : -1;
     }
     static string TaskCommand() { return TaskCommandOf(TaskName); }
-    static string TaskCommandOf(string name) {   // the exe a sign-in task runs, "" if unreadable, or null if there's no task
+    static string TaskCommandOf(string name) { return TaskField(name, "Command"); }   // the exe a sign-in task runs
+    static string TaskField(string name, string tag) {   // a field of a sign-in task, "" if unreadable, or null if there's no task
         try {
             var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/Query /TN \"" + name + "\" /XML") {
                 CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true });
             string xml = p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd(); p.WaitForExit(15000);
             if (p.ExitCode != 0) return null;
-            int a = xml.IndexOf("<Command>"), b = xml.IndexOf("</Command>");
+            string open = "<" + tag + ">";
+            int a = xml.IndexOf(open), b = xml.IndexOf("</" + tag + ">");
             if (a < 0 || b <= a) return "";
-            return xml.Substring(a + 9, b - a - 9).Replace("&quot;", "\"").Replace("&apos;", "'").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&amp;", "&");
+            return xml.Substring(a + open.Length, b - a - open.Length).Replace("&quot;", "\"").Replace("&apos;", "'").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&amp;", "&");
         } catch { return null; }
     }
     static bool Running() { Mutex m; return Mutex.TryOpenExisting(@"Local\CordCapWatcher", out m); }
@@ -1854,6 +1925,11 @@ static class Installer {
         try {
             StopRunning();
             File.Copy(Application.ExecutablePath, installed, true);
+            if (string.Equals(Path.GetFullPath(installed), Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase)) {
+                string args = TaskField(TaskName, "Arguments");      // same cap and cores it was installed with
+                if (!string.IsNullOrEmpty(args)) CreateTask(args);   // brings older tasks up to this version (normal priority)
+                RegisterUninstall();
+            }
             Command(Path.GetDirectoryName(installed), "show");
             if (!TestMode) Run("schtasks.exe", "/Run /TN \"" + TaskName + "\"");
             Tell("CordCap is updated and running. It took over Discord without restarting it.", false);
@@ -1867,7 +1943,8 @@ static class Installer {
         Thread.Sleep(500);
     }
 
-    // The two physical cores Windows lists last, which games and most apps use last (needs 6+ cores; else all cores).
+    // The last two physical cores Windows lists (needs 6+ cores; else all cores). Discord can't spread over the whole CPU.
+    // (Earlier versions said games use these cores last; Windows makes no such promise.)
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetLogicalProcessorInformation(IntPtr buf, ref uint len);
     public static ulong DiscordCores() {
         try {
@@ -1912,7 +1989,7 @@ static class Installer {
     static void Install() {
         ulong mask = DiscordCores();
         bool legacy = HasLegacy();
-        string cores = mask == 0 ? "all your CPU cores (this CPU has fewer than 6 cores)" : "the two CPU cores your games use last";
+        string cores = mask == 0 ? "all your CPU cores (this CPU has fewer than 6 cores)" : "two of your CPU's cores (the last two), so it can't spread over all of them";
         if (!Ask("CordCap keeps Discord's CPU use low and can move Discord between your GPUs. It never changes Discord's own files.\r\n\r\n" +
                  "Installing it will:\r\n" +
                  "  - start CordCap when you sign in to Windows (no admin rights needed)\r\n" +
@@ -1953,7 +2030,7 @@ static class Installer {
             "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
             "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
             "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
-            "    <Priority>7</Priority>\r\n" +
+            "    <Priority>4</Priority>\r\n" +                    // 4 = normal priority; the default 7 is Below Normal
             "  </Settings>\r\n" +
             "  <Actions Context=\"Author\"><Exec><Command>" + x(Exe) + "</Command><Arguments>" + x(args) + "</Arguments><WorkingDirectory>" + x(Dir) + "</WorkingDirectory></Exec></Actions>\r\n" +
             "</Task>\r\n";
@@ -1987,7 +2064,7 @@ static class Installer {
     static void RegisterUninstall() {
         using (var k = Registry.CurrentUser.CreateSubKey(UninstallKey)) {
             k.SetValue("DisplayName", "CordCap" + Sfx);
-            k.SetValue("DisplayVersion", "6.0");
+            k.SetValue("DisplayVersion", Program.Version);
             k.SetValue("Publisher", "CordCap");
             k.SetValue("DisplayIcon", Exe + ",0");
             k.SetValue("InstallLocation", Dir);
