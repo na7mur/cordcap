@@ -1,0 +1,9 @@
+# Built by src\build.cmd
+*.exe
+*.zip
+# Written while CordCap runs
+watch.log
+job.txt
+settings.ini
+nv-result.txt
+command.txt
